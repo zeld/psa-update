@@ -1,7 +1,7 @@
 use std::fmt;
 use std::fs;
 use std::fs::File;
-use std::io::BufReader;
+use std::io::{BufReader, Read};
 use std::path::Path;
 use std::str;
 
@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use log::debug;
 
-use anyhow::{Context, Error, Result, anyhow};
+use anyhow::{Context, Error, Result, anyhow, bail};
 
 use console::Style;
 
@@ -19,6 +19,15 @@ use tar::Archive;
 
 use reqwest::Client;
 use reqwest::redirect::Policy as RedirectPolicy;
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+
+use cms::cert::CertificateChoices;
+use cms::content_info::ContentInfo;
+use cms::signed_data::{SignedData, SignerIdentifier};
+
+use der::{DateTime, Decode};
 
 use crate::download;
 use crate::interact;
@@ -478,7 +487,75 @@ pub async fn download_update(
     })
 }
 
-// Extract firmware update to specified location
+// Extracts the PKCS#7 signature from the S/MIME message of a MediaVersion.ini:
+// the base64 body of the part introduced by a "Content-Transfer-Encoding: base64" header
+fn smime_signature(media_version: &str) -> Result<Vec<u8>> {
+    let encoded: String = media_version
+        .lines()
+        .skip_while(|line| !line.starts_with("Content-Transfer-Encoding: base64"))
+        .skip_while(|line| !line.is_empty()) // remaining MIME headers
+        .skip(1) // blank line ending the headers
+        .take_while(|line| !line.starts_with("--")) // MIME boundary
+        .collect();
+    STANDARD
+        .decode(encoded)
+        .context("invalid or missing base64 signature")
+}
+
+// Returns the expiry of the certificate that signed a MediaVersion.ini
+fn signer_cert_expiry(media_version: &str) -> Result<DateTime> {
+    let signed_data = ContentInfo::from_der(&smime_signature(media_version)?)
+        .context("invalid PKCS#7 content info")?
+        .content
+        .decode_as::<SignedData>()
+        .context("not a PKCS#7 SignedData")?;
+
+    let signer = signed_data
+        .signer_infos
+        .0
+        .iter()
+        .next()
+        .context("no signer")?;
+    let SignerIdentifier::IssuerAndSerialNumber(signer_id) = &signer.sid else {
+        bail!("unsupported signer identifier");
+    };
+
+    // The bundle may embed other certificates, so look the signer up rather than taking any
+    let certificates = signed_data.certificates.context("no certificates")?;
+    let signer_cert = certificates
+        .0
+        .iter()
+        .filter_map(|choice| match choice {
+            CertificateChoices::Certificate(cert) => Some(&cert.tbs_certificate),
+            CertificateChoices::Other(_) => None,
+        })
+        .find(|cert| {
+            cert.issuer == signer_id.issuer && cert.serial_number == signer_id.serial_number
+        })
+        .context("signer certificate not found in bundle")?;
+
+    Ok(signer_cert.validity.not_after.to_date_time())
+}
+
+// Returns the expiry of the certificate that signed a downloaded firmware or map TAR,
+// as found in its MediaVersion.ini
+pub fn firmware_cert_expiry(path: &Path) -> Result<DateTime> {
+    let mut archive = Archive::new(File::open(path)?);
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        if entry
+            .path()?
+            .file_name()
+            .is_some_and(|name| name == "MediaVersion.ini")
+        {
+            let mut media_version = String::new();
+            entry.read_to_string(&mut media_version)?;
+            return signer_cert_expiry(&media_version);
+        }
+    }
+    Err(anyhow!("MediaVersion.ini not found"))
+}
+
 pub fn extract_update(update: &DownloadedUpdate, destination_path: &Path) -> Result<(), Error> {
     if let Some(license_filename) = &update.license_filename {
         debug!("Copying licence file");
@@ -520,4 +597,92 @@ pub fn extract_update(update: &DownloadedUpdate, destination_path: &Path) -> Res
     progress_bar.finish();
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // MediaVersion.ini of a NAC firmware, signed by "Continental / NAC / 1" (valid until 2024-11-03).
+    // The signed payload is trimmed: only the S/MIME framing and the signature are parsed.
+    // The raw string is deliberately not indented, as base64 lines must not be.
+    const SIGNED_MEDIA_VERSION: &str = r#"MIME-Version: 1.0
+Content-Type: multipart/signed; protocol="application/x-pkcs7-signature"; micalg=sha1; boundary="----953A0E5DBB9257DF0DC90227ADBD1C3E"
+
+This is an S/MIME signed message
+
+------953A0E5DBB9257DF0DC90227ADBD1C3E
+[MediaHeader]
+MediaVersion=001315031666020829
+
+------953A0E5DBB9257DF0DC90227ADBD1C3E
+Content-Type: application/x-pkcs7-signature; name="smime.p7s"
+Content-Transfer-Encoding: base64
+Content-Disposition: attachment; filename="smime.p7s"
+
+MIIJdwYJKoZIhvcNAQcCoIIJaDCCCWQCAQExDzANBglghkgBZQMEAgEFADALBgkq
+hkiG9w0BBwGgggbDMIIGvzCCBKegAwIBAgIBDjANBgkqhkiG9w0BAQsFADCB2zEL
+MAkGA1UEBhMCRlIxDjAMBgNVBAcMBVBhcmlzMRwwGgYDVQQKDBNQU0EgUGV1Z2Vv
+dCBDaXRyb2VuMSAwHgYDVQQLDBdDZXJ0aWZpY2F0ZSBBdXRob3JpdGllczE6MDgG
+A1UECwwxKGMpIFBTQSBQZXVnZW90IENpdHJvZW4gLSBGb3IgYXV0aG9yaXplZCB1
+c2Ugb25seTEXMBUGA1UECwwOMDAwMiAzMTkxODczMDgxJzAlBgNVBAMMHlBTQSAt
+IE9WSVAgLSBDb2RlIHNpZ25pbmcgLSBHMTAeFw0yMTExMDMxNDM4MDRaFw0yNDEx
+MDMxNDM4MDRaMIHEMQswCQYDVQQGEwJGUjEOMAwGA1UEBwwFUGFyaXMxHDAaBgNV
+BAoME1BTQSBQZXVnZW90IENpdHJvZW4xKzApBgNVBAsMIk9wZW4gVmVoaWNsZSBJ
+bmZvdGFpbm1lbnQgUGxhdGZvcm0xOjA4BgNVBAsMMShjKSBQU0EgUGV1Z2VvdCBD
+aXRyb2VuIC0gRm9yIGF1dGhvcml6ZWQgdXNlIG9ubHkxHjAcBgNVBAMMFUNvbnRp
+bmVudGFsIC8gTkFDIC8gMTCCASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEB
+AOBYb5vs2CUfHp2bk/vL+6K2Y0WOpAPHhRDKGjunX5A/Vt9D7+DEp50WugPv7mqo
+sZAfVLkou380+EtMXJ1K//QDDLXANyVDH/k2MvCnJiiEnnXML3ZP65CMjLZh88G+
+4X02wR0xjwzHfu08fdZsYZYeQ7MLIW7GCZbUYAliL3PxjsMeHnFgNHZVMQ/3ITj+
+xpdJ+VM5FcqwBwK1682FuQRE+f2RYWHtTGzsDe1A27B4VSnBfnhACP4l9yOqbIUS
+Bf7E7ZNLhgYX0Zz2WKSckSkjd1q+SpYlCY5PW+uL0KWeQv85RDVR4EkZhXSDdta3
+t6i0NNAj6wl/pHHvi+nfRnMCAwEAAaOCAaEwggGdMB0GA1UdDgQWBBSwvNci2XUe
+fzeuwrr1iyOGcthSGjAfBgNVHSMEGDAWgBSvO0Oi+I9jP6iOFYj+UxqRhR9ibzCB
+rgYDVR0gBIGmMIGjMIGgBgoqgXoBF84QAgEDMIGRMFsGCCsGAQUFBwICME8wGhYT
+UFNBIFBldWdlb3QgQ2l0cm9lbjADAgEDGjFQU0EgLSBPVklQIC0gQ29kZSBzaWdu
+aW5nIC0gRzEgQ2VydGlmaWNhdGUgcG9saWN5MDIGCCsGAQUFBwIBFiZodHRwOi8v
+cGtpLnAzY3MuY29tL1BDX1BTQV9PVklQX0NTLnBkZjAdBgNVHSUEFjAUBggrBgEF
+BQcDBAYIKwYBBQUHAwMwDgYDVR0PAQH/BAQDAgeAMDcGA1UdHwQwMC4wLKAqoCiG
+Jmh0dHA6Ly9wa2kucDNjcy5jb20vUFNBLU9WSVAtQ1MtRzEuY3JsMEIGCCsGAQUF
+BwEBBDYwNDAyBggrBgEFBQcwAoYmaHR0cDovL3BraS5wM2NzLmNvbS9QU0EtT1ZJ
+UC1DUy1HMS5jcnQwDQYJKoZIhvcNAQELBQADggIBAJRz1Ef4O3FHM1rNuXeRLB2f
+houDBGhVd6B4uq+d0ngXiYDv/J/M2U7asGn/c6dT9/ThBOO2FgEmsYp9jcn9uTyY
+AxzqeOVvmFLeTgj8+3KZ8hau58ynmmXV+WSWsmTOuXhyFdO86q972xrqx+SGZmIH
+yctcX0uk1agvERoPomL8WhgoSj7m4E9jbWnWX/zGbtlJC62H02GCqAwgpGCohUdB
+t+StIMd6YlpM2AUqF1ngR6bLfCOCm22Sju0h0o3NEJTT6E1XwV3rVWJ44aqCHCDE
+amZZgZg+/I75ZAlz/SMUkILX1hn3l54ITn+NP13st8i9rx9q2lAKYfE3Xpi6xz4O
+pWfDbEPM3vIoWDAiHx2qCha3j3EeGVQuw9nzfiqC6fsLEnHMNw4zZd6woCglqSQ6
+vMHzz/8sWXYe8eVhrtMJzjmhSYzgIbXL3+6JmFSieLiQBrUOXU5D14IEyRfnWt+w
+3KhkaJONWgmrqMcZlVj9CHYE7MPgWBtJ6qmvQ0Qryath+b8lVTnROVSMJoI0LpEa
+7RxqLAyqyyRJu9Nb20JF2TCxVw1MW2uWjSbyOQkwFUgnurGsa8dnU6scCC8hmslb
+k07WH67uyVjYNHqcwDwNbKazFWTwKjYN09a8w+Vz5e8uA3+SiPkEfm/9rbMpHnNf
+/vc0WoYBQF4zNSQF4OpnMYICeDCCAnQCAQEwgeEwgdsxCzAJBgNVBAYTAkZSMQ4w
+DAYDVQQHDAVQYXJpczEcMBoGA1UECgwTUFNBIFBldWdlb3QgQ2l0cm9lbjEgMB4G
+A1UECwwXQ2VydGlmaWNhdGUgQXV0aG9yaXRpZXMxOjA4BgNVBAsMMShjKSBQU0Eg
+UGV1Z2VvdCBDaXRyb2VuIC0gRm9yIGF1dGhvcml6ZWQgdXNlIG9ubHkxFzAVBgNV
+BAsMDjAwMDIgMzE5MTg3MzA4MScwJQYDVQQDDB5QU0EgLSBPVklQIC0gQ29kZSBz
+aWduaW5nIC0gRzECAQ4wDQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJ
+KoZIhvcNAQcBMBwGCSqGSIb3DQEJBTEPFw0yMjEwMTgwODI2MzBaMC8GCSqGSIb3
+DQEJBDEiBCBfjULWKF1RQGvVl64QbJsCGNXC2YMyvE1J8ToXpc842TANBgkqhkiG
+9w0BAQEFAASCAQAbAEUz58JoGtv6qYT6RAfdIGev0mM20MYR8b8yytix7BTKKmp4
+ouR+vnI/ZQyKyRKpr1f/5udos3tFalDGlBI50fmyX6PalNbvDIOyyW75kjFCYXbr
+dF2uZZMLYQaaStGSjfi+efWspOEgr+fU0rOKEAhhuM6EBcS6N5xWRkcxdUT7DiSO
+dh1kKHgKPh+I5CB5n8XP4zKwDd8SH3cRlJrndKej92FEWlk3mAeeJ8RDExfdpDsn
+1nPccUvdLB01q+5AvSvUBQ+hYpffnZ2ZNMYdczvXzm8eCaeWukCTgzboLM8dnsnT
+O0uo/n+5rS2qr+CwwzfIJo9Hh6f5VviLDZH1
+
+------953A0E5DBB9257DF0DC90227ADBD1C3E--
+"#;
+
+    #[test]
+    fn signer_cert_expiry_reads_signer_not_after() {
+        let expiry = signer_cert_expiry(SIGNED_MEDIA_VERSION).unwrap();
+        assert_eq!(expiry, DateTime::new(2024, 11, 3, 14, 38, 4).unwrap());
+    }
+
+    #[test]
+    fn signer_cert_expiry_rejects_unsigned_content() {
+        assert!(signer_cert_expiry("[MediaHeader]\nMediaVersion=1\n").is_err());
+    }
 }

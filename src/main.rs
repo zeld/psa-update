@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::time::SystemTime;
 use std::vec::Vec;
 
 use futures_util::future::try_join_all;
@@ -205,6 +206,36 @@ async fn main() -> Result<(), Error> {
         try_join_all(downloads).await?
     };
 
+    // Check signing certificates of downloaded files
+    // Only NAC packages are signed; for RCC, scanning the whole TAR would find nothing
+    if is_nac {
+        for update in &downloaded_updates {
+            match psa::firmware_cert_expiry(Path::new(&update.update_filename)) {
+                Ok(expiry) if expiry.to_system_time() > SystemTime::now() => {
+                    println!(
+                        "  {}  {}",
+                        update.update_filename,
+                        style(format!("signer valid until {expiry}")).green()
+                    );
+                }
+                Ok(expiry) => {
+                    interact::warn(&format!(
+                        "{}: signing certificate expired {expiry} — the car may reject this update",
+                        update.update_filename
+                    ));
+                    if interactive && !interact::confirm("Continue anyway?")? {
+                        return Ok(());
+                    }
+                }
+                Err(e) => debug!(
+                    "{}: cannot check signing certificate: {e:#}",
+                    update.update_filename
+                ),
+            }
+        }
+    }
+
+    // Extraction
     let mut extract_location = extract_location.map(str::to_string);
     if interactive && extract_location.is_none() {
         println!(

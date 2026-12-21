@@ -26,4 +26,8 @@ indicatif = "0.18"
 
 tar = "0.4"
 
+base64 = "0.23"
+cms = { version = "0.2", default-features = false }
+der = { version = "0.7", features = ["std"] }
+
 sysinfo = "0.39"
