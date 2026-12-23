@@ -26,6 +26,47 @@ use crate::interact;
 // User agent required by the CloudFront proxy
 pub(crate) const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36";
 
+// The PSA API answers with "Connection: close" and no Content-Length, then drops
+// the TCP connection without sending a TLS close_notify. With OpenSSL >= 3.0 that
+// surfaces as an "unexpected eof while reading" error from reqwest while the body
+// is read, even though the full body was received. reqwest cannot set
+// SSL_OP_IGNORE_UNEXPECTED_EOF on its native-tls connector, so for responses whose
+// body is framed by connection close (no Content-Length / Transfer-Encoding) the
+// trailing "unexpected eof" error is treated as end-of-body.
+fn is_unexpected_eof(err: &reqwest::Error) -> bool {
+    let mut source: &dyn std::error::Error = err;
+    loop {
+        if source.to_string().contains("unexpected eof") {
+            return true;
+        }
+        match source.source() {
+            Some(s) => source = s,
+            None => return false,
+        }
+    }
+}
+
+async fn read_body(response: reqwest::Response) -> Result<String, Error> {
+    use futures_util::StreamExt;
+
+    let eof_framed = response.headers().get(reqwest::header::CONTENT_LENGTH).is_none()
+        && response
+            .headers()
+            .get(reqwest::header::TRANSFER_ENCODING)
+            .is_none();
+
+    let mut stream = response.bytes_stream();
+    let mut body = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        match chunk {
+            Ok(chunk) => body.extend_from_slice(&chunk),
+            Err(err) if eof_framed && is_unexpected_eof(&err) => break,
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(String::from_utf8_lossy(&body).into_owned())
+}
+
 // URL to query vehicle device: NAC or RCC
 const DEVICE_URL: &str = "https://api.groupe-psa.com/applications/majesticf/v1/devices/{VIN}?client_id=20a4cf7c-f5fb-41d5-9175-a6e23b9880e5";
 
@@ -288,7 +329,7 @@ pub async fn request_device_information(
         ));
     }
 
-    let response_text = response.text().await?;
+    let response_text = read_body(response).await?;
     debug!("Received response body {response_text}");
 
     let device_response: DeviceResponse = serde_json::from_str(&response_text)
@@ -360,7 +401,7 @@ pub async fn request_available_updates(
         ));
     }
 
-    let response_text = response.text().await?;
+    let response_text = read_body(response).await?;
     debug!("Received response body {response_text}");
 
     let update_response: UpdateResponse = serde_json::from_str(&response_text)
